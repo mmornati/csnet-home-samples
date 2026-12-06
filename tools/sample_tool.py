@@ -224,6 +224,7 @@ UNIT_TYPES = {
     "name": str,
     "model": str,
     "capacity_hp": (int, float),
+    "capacity_kw": (int, float),  # nominal heating capacity, optional
     "power_supply": str,
     "suction_sensor": bool,
     "dhw": bool,

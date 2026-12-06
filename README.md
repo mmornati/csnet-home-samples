@@ -77,6 +77,31 @@ python tools/history_to_sample.py --ha-url http://homeassistant.local:8123 --tok
   --out samples/my-unit/2026-11-13-cold.jsonl.gz
 ```
 
+### Older days, from VictoriaMetrics
+
+A Home Assistant that also writes its states to VictoriaMetrics (through the
+`influxdb` integration) keeps them far longer than 10 days. `--victoria-url`
+reads the history from there; `--registry` is the entity registry list of the
+integration (or give `--ha-url` and `--token-file` to fetch it):
+
+```bash
+python tools/history_to_sample.py --victoria-url http://homeassistant.local:8428 --registry registry.json \
+  --template csnet-sample-20261119-0637.jsonl.gz --start 2026-11-23T00:00 --end 2026-11-26T00:00 \
+  --meter-energy sensor.my_meter_energy --meter-power sensor.my_meter_power \
+  --out samples/my-unit/2026-11-23-cold.jsonl.gz
+```
+
+Such a store only keeps numbers. A state that is a text (the zone's mode)
+keeps the template's value, and the time of the last communication is the time
+Home Assistant saw it change, listed under `approximated_fields` in the header.
+Rebuilt both ways, 13–15 Nov gives the same meter readings at every poll and the
+same unit readings on all but a few of the 4320 polls (where Home Assistant
+had stored "unavailable", or an entity had another id at the time).
+
+CSNet's own heat records come from the template, and CSNet only keeps about 14
+days of hourly records: record the template within 14 days of the period, or the
+sample has no CSNet heat.
+
 ## Privacy
 
 A sample is redacted the same way as the integration's diagnostics download:

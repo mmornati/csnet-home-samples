@@ -18,6 +18,23 @@ first.
         --meter-energy sensor.my_meter_energy --meter-power sensor.my_meter_power \\
         --out samples/my-unit/2026-11-13.jsonl.gz
 
+Home Assistant instances that also write their states to VictoriaMetrics (or
+another store speaking the Prometheus export API, fed by the ``influxdb``
+integration) keep them far longer than 10 days. ``--victoria-url`` reads the
+history from there instead:
+
+    python tools/history_to_sample.py \\
+        --victoria-url http://homeassistant.local:8428 --registry registry.json \\
+        --template csnet-sample-20261119-0637.jsonl.gz \\
+        --start 2026-11-23T00:00 --end 2026-11-26T00:00 --out samples/my-unit/2026-11-23.jsonl.gz
+
+``registry.json`` is the entity registry list of the integration (entity_id
+and unique_id of each entity); with ``--ha-url`` and ``--token-file`` it is
+fetched from Home Assistant instead. Such a store only keeps numbers: a
+state that is a text (the zone's mode) keeps the template's value, and the
+time of the last communication is the time Home Assistant saw it change
+(``approximated_fields`` in the header).
+
 A rebuilt sample is marked ``"source": "ha-history"``. Its readings come from
 what Home Assistant stored: a value only changes in history when it changes on
 the unit, so the result matches what the integration read at each poll. The
@@ -60,7 +77,14 @@ def _int(value: Any) -> int | None:
 
 
 def _on(value: Any) -> int | None:
+    if isinstance(value, (int, float)):  # a store of numbers holds on/off as 1/0
+        return int(bool(value))
     return {"on": 1, "off": 0}.get(value)
+
+
+def _flag(value: Any) -> bool | None:
+    state = _on(value)
+    return None if state is None else bool(state)
 
 
 def _times(factor: float) -> Callable[[Any], int | None]:
@@ -87,6 +111,7 @@ STATUS_FIELDS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "installation-gas_temperature": ("gasTemp", _int),
     "installation-liquid_temperature": ("liquidTemp", _int),
     "installation-defrost": ("defrosting", _on),
+    "binary-defrost": ("defrosting", _on),  # its unique id since the binary sensor platform
     "compressor-compressor_frequency": ("ouHz", _int),
     "compressor-compressor_current": ("ouCurrent", _int),
     "compressor-compressor_capacity": ("unitCapacity", _int),
@@ -110,7 +135,7 @@ ZONE_FIELDS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "setting_temperature": ("settingTemperature", _num),
     "on_off": ("onOff", _on),
     "mode": ("mode", lambda v: {"cool": 0, "heat": 1, "heat_cool": 2}.get(v)),
-    "doingBoost": ("doingBoost", lambda v: {"on": True, "off": False}.get(v)),
+    "doingBoost": ("doingBoost", _flag),
     "alarm_code": ("alarmCode", _int),
 }
 # Climate attributes -> element field
@@ -215,6 +240,93 @@ async def fetch_history(url: str, token: str, start: datetime, end: datetime, ex
             )
             history = (await ws.receive_json())["result"]
     return registry, history
+
+
+def _victoria(url: str, path: str, params: list[tuple[str, str]]) -> str:
+    from urllib.parse import urlencode
+    from urllib.request import urlopen
+
+    with urlopen(f"{url.rstrip('/')}{path}", data=urlencode(params).encode(), timeout=300) as reply:  # noqa: S310 - the user's own URL
+        return reply.read().decode("utf-8")
+
+
+def _plain(value: float) -> int | float:
+    return int(value) if float(value).is_integer() else value
+
+
+def fetch_victoria(url: str, registry: list[dict], start: datetime, end: datetime, extra: list[str]) -> tuple[dict, list[str]]:
+    """Return the history of the integration's entities from VictoriaMetrics, shaped like Home Assistant's.
+
+    The influxdb integration writes every state change as one point: the state
+    in the field ``value`` when it is a number (on/off are 1/0), each numeric
+    attribute in a field of its name. VictoriaMetrics names the series
+    ``<entity_id>_<field>`` and drops the texts. The second value returned is
+    the list of the fields that could only be approximated.
+    """
+    timestamps = {e["entity_id"] for e in registry if (e.get("original_device_class") or e.get("device_class")) == "timestamp"}
+    wanted = [e["entity_id"] for e in registry] + extra
+    by_domain: dict[str, list[str]] = {}
+    for entity_id in wanted:
+        domain, _, object_id = entity_id.partition(".")
+        by_domain.setdefault(domain, []).append(object_id)
+    begin = start - timedelta(hours=1)
+    # entity -> time -> field -> value
+    points: dict[str, dict[float, dict[str, float]]] = {entity_id: {} for entity_id in wanted}
+
+    def add(metric: dict, when: float, value: float) -> None:
+        entity_id = f"{metric.get('domain')}.{metric.get('entity_id')}"
+        name = metric.get("__name__", "")
+        if entity_id in points and name.startswith(entity_id + "_"):
+            points[entity_id].setdefault(when, {})[name[len(entity_id) + 1 :]] = value
+
+    for domain, object_ids in by_domain.items():
+        selector = '{domain="%s",entity_id=~"%s"}' % (domain, "|".join(sorted(object_ids)))
+        # the state at the start: a value that did not change for days was written long before
+        seeds: dict[str, tuple[float, float]] = {}
+        for query in (f"tlast_over_time({selector}[60d]) keep_metric_names", f"last_over_time({selector}[60d]) keep_metric_names"):
+            reply = json.loads(_victoria(url, "/api/v1/query", [("query", query), ("time", begin.isoformat())]))
+            for item in reply["data"]["result"]:
+                key = json.dumps(item["metric"], sort_keys=True)
+                number = float(item["value"][1])
+                seeds[key] = (number, 0.0) if key not in seeds else (seeds[key][0], number)
+        latest: dict[tuple, tuple[float, dict, float]] = {}
+        for key, (when, value) in seeds.items():
+            metric = json.loads(key)
+            name = (metric.get("domain"), metric.get("entity_id"), metric.get("__name__"))
+            # an entity renamed in the meantime has several series: the latest one is its state
+            if name not in latest or when > latest[name][0]:
+                latest[name] = (when, metric, value)
+        for _, metric, value in latest.values():
+            add(metric, begin.timestamp(), value)
+        text = _victoria(url, "/api/v1/export", [("match[]", selector), ("start", begin.isoformat()), ("end", end.isoformat())])
+        for line in text.splitlines():
+            if line.strip():
+                item = json.loads(line)
+                for when, value in zip(item["timestamps"], item["values"]):
+                    if value is not None:
+                        add(item["metric"], when / 1000, value)
+
+    history: dict[str, list[dict]] = {}
+    approximated: set[str] = set()
+    for entity_id, by_time in points.items():
+        rows = []
+        attributes: dict[str, Any] = {}
+        usable = False
+        for when in sorted(by_time):
+            fields = by_time[when]
+            attributes = {**attributes, **{k: _plain(v) for k, v in fields.items() if k not in ("value", "state") and not k.endswith("_str")}}
+            state: Any = None
+            if "value" in fields:
+                state = _plain(fields["value"])
+            elif entity_id in timestamps and when > begin.timestamp():
+                # the text is lost: the time Home Assistant saw it change is within a poll of it
+                state = datetime.fromtimestamp(int(when), tz=timezone.utc).isoformat()
+                approximated.add("lastComm")
+            usable = usable or state is not None or bool(attributes)
+            rows.append({"s": state, "a": attributes, "lu": when})
+        if usable:
+            history[entity_id] = rows
+    return history, sorted(approximated)
 
 
 def _record_date(record: dict) -> tuple[int, int, int]:
@@ -322,14 +434,24 @@ def build(
     meter_energy: str | None,
     meter_power: str | None,
     notes: str,
+    extra_header: dict | None = None,
 ) -> tuple[dict, list[dict]]:
     """Return the header and the lines of the rebuilt sample."""
     tz = ZoneInfo(time_zone)
     by_key = {e["unique_id"].removeprefix(f"{DOMAIN}-"): e["entity_id"] for e in registry}
     series = {entity: Series(rows) for entity, rows in history.items()}
 
-    status_sources = {field: (series[by_key[key]], convert) for key, (field, convert) in STATUS_FIELDS.items() if by_key.get(key) in series}
-    attribute_sources = {field: (series[by_key[key]], attr) for key, (field, attr) in STATUS_ATTRIBUTE_FIELDS.items() if by_key.get(key) in series}
+    def has_state(source: Series) -> bool:
+        return any(state is not None for state in source.states)
+
+    status_sources = {
+        field: (series[by_key[key]], convert) for key, (field, convert) in STATUS_FIELDS.items() if by_key.get(key) in series and has_state(series[by_key[key]])
+    }
+    attribute_sources = {
+        field: (series[by_key[key]], attr)
+        for key, (field, attr) in STATUS_ATTRIBUTE_FIELDS.items()
+        if by_key.get(key) in series and any(attr in a for a in series[by_key[key]].attributes)
+    }
     weather = series.get(by_key.get("installation-weather_temperature", ""))
 
     zones: dict[tuple, dict] = {}
@@ -340,7 +462,7 @@ def build(
         if parts[0] == "zone" and len(parts) == 5:
             device, room, element_type, name = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
             zone = zones.setdefault((device, room, element_type), {"fields": {}, "climate": None, "rssi": None, "last_comm": None})
-            if name in ZONE_FIELDS:
+            if name in ZONE_FIELDS and has_state(series[entity_id]):
                 zone["fields"][ZONE_FIELDS[name][0]] = (series[entity_id], ZONE_FIELDS[name][1])
             elif name == "wifi_signal":
                 zone["rssi"] = series[entity_id]
@@ -363,6 +485,7 @@ def build(
         "notes": notes,
         "template_integration_version": template["_header"].get("integration_version"),
         "rebuilt_fields": rebuilt,
+        **(extra_header or {}),
     }
 
     # a reply of the slower kinds is written only when it changed: the replay keeps the last one
@@ -407,7 +530,8 @@ def build(
                 _, attributes = zone["climate"].at(epoch)
                 for attribute, field in CLIMATE_ATTRIBUTES.items():
                     if attribute in attributes and attributes[attribute] is not None:
-                        element[field] = attributes[attribute]
+                        # a store of numbers holds true/false as 1/0
+                        element[field] = bool(attributes[attribute]) if isinstance(element.get(field), bool) else attributes[attribute]
             for device in data.get("device_status", []):
                 if device.get("id") == element.get("deviceId"):
                     device["currentTimeMillis"] = int(ms)
@@ -481,6 +605,7 @@ def main() -> int:
     parser.add_argument("--time-zone", default=None, help="Home Assistant's time zone (default: the template's)")
     parser.add_argument("--ha-url", help="Home Assistant URL, to fetch the history")
     parser.add_argument("--token-file", type=Path, help="file holding a long-lived access token")
+    parser.add_argument("--victoria-url", help="VictoriaMetrics URL, to read the history written there by the influxdb integration")
     parser.add_argument("--registry", type=Path, help="saved entity registry list (instead of fetching)")
     parser.add_argument("--history", type=Path, help="saved history_during_period result (instead of fetching)")
     parser.add_argument("--meter-energy", help="energy sensor of a meter on the heat pump's circuit")
@@ -495,15 +620,27 @@ def main() -> int:
     start = datetime.fromisoformat(args.start).replace(tzinfo=tz)
     end = datetime.fromisoformat(args.end).replace(tzinfo=tz)
     extra = [e for e in (args.meter_energy, args.meter_power) if e]
-    if args.history and args.registry:
+    extra_header: dict = {}
+    if args.victoria_url:
+        if args.registry:
+            registry = json.loads(args.registry.read_text(encoding="utf-8"))
+        elif args.ha_url and args.token_file:
+            token = args.token_file.expanduser().read_text(encoding="utf-8").strip()
+            registry, _ = asyncio.run(fetch_history(args.ha_url, token, start, start, []))
+        else:
+            parser.error("with --victoria-url, give --registry, or --ha-url and --token-file to fetch it")
+        registry = [e for e in registry if e.get("platform", DOMAIN) == DOMAIN]
+        history, approximated = fetch_victoria(args.victoria_url, registry, start, end, extra)
+        extra_header = {"history_store": "victoriametrics", "approximated_fields": approximated}
+    elif args.history and args.registry:
         registry = json.loads(args.registry.read_text(encoding="utf-8"))
         history = json.loads(args.history.read_text(encoding="utf-8"))
     elif args.ha_url and args.token_file:
         token = args.token_file.expanduser().read_text(encoding="utf-8").strip()
         registry, history = asyncio.run(fetch_history(args.ha_url, token, start, end, extra))
     else:
-        parser.error("give --ha-url and --token-file, or --registry and --history")
-    header, lines = build(template, registry, history, start, end, time_zone, args.meter_energy, args.meter_power, args.notes)
+        parser.error("give --ha-url and --token-file, or --registry and --history, or --victoria-url")
+    header, lines = build(template, registry, history, start, end, time_zone, args.meter_energy, args.meter_power, args.notes, extra_header)
     write(args.out, header, lines)
     print(f"{args.out}: {sum(1 for line in lines if line['kind'] == 'installation_devices')} polls, {args.out.stat().st_size / 1e6:.1f} MB")
     return 0

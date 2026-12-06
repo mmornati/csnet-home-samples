@@ -1,7 +1,8 @@
 {
-  "name": "Yutaki S 8 HP, three phase",
+  "name": "Yutaki S 8 HP (20 kW), three phase",
   "model": "Yutaki S (split, R32), one indoor unit",
   "capacity_hp": 8,
+  "capacity_kw": 20,
   "power_supply": "three_phase",
   "suction_sensor": false,
   "dhw": false,

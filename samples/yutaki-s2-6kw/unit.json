@@ -2,6 +2,7 @@
   "name": "Yutaki S 2.0 HP 6 kW, single phase",
   "model": "Yutaki S (split), one indoor unit with integrated 220 l DHW tank",
   "capacity_hp": 2,
+  "capacity_kw": 6,
   "power_supply": "single_phase",
   "suction_sensor": true,
   "dhw": true,
