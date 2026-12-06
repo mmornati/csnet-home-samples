@@ -2,6 +2,7 @@
   "name": "Yutaki S 8 kW, single phase",
   "model": "Yutaki S (split), one indoor unit",
   "capacity_hp": 3,
+  "capacity_kw": 8,
   "power_supply": "single_phase",
   "suction_sensor": true,
   "dhw": false,

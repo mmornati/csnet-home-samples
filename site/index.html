@@ -142,7 +142,7 @@ function row(s) {
     ...(s.modes || []).filter((m) => m !== "heat").map((m) => `<span class="chip">${esc(m)}</span>`),
   ].filter(Boolean).join("");
   return `<tr>
-    <td><div class="unit-name">${esc(u.name || s.unit)}</div><div class="sub">${esc(u.model || "")}${u.capacity_hp ? ` · ${esc(u.capacity_hp)} HP` : ""}</div><div class="chips">${chips}</div>${s.notes ? `<div class="sub" style="margin-top:6px">${esc(s.notes)}</div>` : ""}</td>
+    <td><div class="unit-name">${esc(u.name || s.unit)}</div><div class="sub">${esc(u.model || "")}${u.capacity_hp ? ` · ${esc(u.capacity_hp)} HP` : ""}${u.capacity_kw ? ` · ${esc(u.capacity_kw)} kW` : ""}</div><div class="chips">${chips}</div>${s.notes ? `<div class="sub" style="margin-top:6px">${esc(s.notes)}</div>` : ""}</td>
     <td class="num">${day(s.start)}<div class="sub">${s.days >= 1 ? fmt(s.days, 1) + " days" : Math.round(s.days * 1440) + " min"} · ${esc(s.polls)} polls</div></td>
     <td class="num">${fmt(s.outdoor_min, 0)} / ${fmt(s.outdoor_mean, 1)} / ${fmt(s.outdoor_max, 0)}<div class="sub">min / mean / max</div></td>
     <td class="num">${fmt(s.running_hours, 1)} h<div class="sub">${esc(s.compressor_starts)} start${s.compressor_starts === 1 ? "" : "s"} · max ${esc(s.max_hz)} Hz</div></td>
